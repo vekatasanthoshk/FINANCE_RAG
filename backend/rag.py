@@ -18,7 +18,7 @@ from db import qdrant_client
 
 # Initialize Google GenAI Embeddings
 # Make sure GOOGLE_API_KEY is in your environment or .env file
-embeddings = GoogleGenerativeAIEmbeddings(model="models/text-embedding-004")
+embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
 
 # Create collection if it doesn't exist
 try:
@@ -26,7 +26,7 @@ try:
 except Exception:
     qdrant_client.create_collection(
         collection_name=COLLECTION_NAME,
-        vectors_config=VectorParams(size=768, distance=Distance.COSINE),
+        vectors_config=VectorParams(size=3072, distance=Distance.COSINE),
     )
 
 def chunk_document(text: str):

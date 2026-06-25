@@ -22,7 +22,7 @@ anonymizer = AnonymizerEngine()
 
 # Initialize Qdrant and Embeddings
 from db import qdrant_client
-embeddings = GoogleGenerativeAIEmbeddings(model="models/text-embedding-004")
+embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
 
 # Metrics state
 metrics_data = {
@@ -57,11 +57,11 @@ async def embed_and_retrieve(query: str) -> str:
     def _retrieve():
         try:
             query_vector = embeddings.embed_query(query)
-            search_result = qdrant_client.search(
+            search_result = qdrant_client.query_points(
                 collection_name="financial_docs_google",
-                query_vector=query_vector,
+                query=query_vector,
                 limit=4
-            )
+            ).points
             return "\n".join([f"[Source: {hit.payload.get('filename', 'Unknown')}] {hit.payload['text']}" for hit in search_result])
         except Exception as e:
             print("Qdrant retrieval error:", e)
@@ -102,7 +102,7 @@ Query: {query}
         if not api_key:
              return "Error: No GOOGLE_API_KEY provided in environment variables."
              
-        llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash-latest", google_api_key=api_key)
+        llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=api_key)
         response = await llm.ainvoke([HumanMessage(content=prompt)])
         return response.content
     except Exception as e:
