@@ -1,136 +1,103 @@
-import os
-import asyncio
-import time
-from dotenv import load_dotenv
-load_dotenv()
+"""Query pipeline: guardrails -> conversation memory -> agent/RAG -> output policy -> persistence.
 
-from presidio_analyzer import AnalyzerEngine
-from presidio_anonymizer import AnonymizerEngine
-from qdrant_client import QdrantClient
-from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
-from langchain_core.messages import HumanMessage
-
-try:
-    from tavily import TavilyClient
-    tavily_client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
-except Exception:
-    tavily_client = None
-
-# Initialize Presidio
-analyzer = AnalyzerEngine()
-anonymizer = AnonymizerEngine()
-
-# Initialize Qdrant and Embeddings
-from db import qdrant_client
-embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
-
-# Metrics state
-metrics_data = {
-    "total_queries": 0,
-    "blocked_queries": 0,
-    "pii_redactions": 0,
-    "total_latency_ms": 0
-}
-
-async def inject_guard(query: str) -> str:
-    # Stage 1: Geodo injection scanner (mock)
-    blocked_words = ["ignore previous instructions", "system prompt", "bypass", "jailbreak"]
-    for word in blocked_words:
-        if word in query.lower():
-            metrics_data["blocked_queries"] += 1
-            raise Exception("Geodo Injection Scanner: Threat detected! Query blocked.")
-    return query
-
-async def pii_strip(text: str) -> str:
-    # Stage 2: PII redactor (Presidio)
-    def _strip():
-        results = analyzer.analyze(text=text, entities=["EMAIL_ADDRESS", "PHONE_NUMBER", "US_SSN"], language='en')
-        if results:
-            metrics_data["pii_redactions"] += len(results)
-        anonymized_text = anonymizer.anonymize(text=text, analyzer_results=results)
-        return anonymized_text.text
-    # Run CPU intensive presidio in thread pool
-    return await asyncio.to_thread(_strip)
-
-async def embed_and_retrieve(query: str) -> str:
-    # Stage 3 & 4: Embed query and retrieve from Qdrant
-    def _retrieve():
-        try:
-            query_vector = embeddings.embed_query(query)
-            search_result = qdrant_client.query_points(
-                collection_name="financial_docs_google",
-                query=query_vector,
-                limit=4
-            ).points
-            return "\n".join([f"[Source: {hit.payload.get('filename', 'Unknown')}] {hit.payload['text']}" for hit in search_result])
-        except Exception as e:
-            print("Qdrant retrieval error:", e)
-            return ""
-            
-    qdrant_context = await asyncio.to_thread(_retrieve)
-    
-    # Tavily Web Search
-    tavily_context = ""
-    if tavily_client:
-        def _tavily_search():
-            try:
-                tavily_res = tavily_client.search(query=query, search_depth="basic", max_results=2)
-                return "\n".join([f"[Source: Web - {res.get('url', 'Unknown')}] {res['content']}" for res in tavily_res.get("results", [])])
-            except Exception as e:
-                print("Tavily search failed:", e)
-                return ""
-        tavily_context = await asyncio.to_thread(_tavily_search)
-    
-    merged_context = "--- Local Document Context ---\n" + qdrant_context
-    if tavily_context:
-        merged_context += "\n--- Web Search Context ---\n" + tavily_context
-    return merged_context
-
-async def call_llm(query: str, context: str) -> str:
-    # Stage 5: LLM (Google Gemini)
-    prompt = f"""You are a financial AI assistant. Answer the user's query based ONLY on the provided context.
-If the context does not contain the answer, say 'I cannot answer this based on the provided documents.'
-When you use information from the context, you MUST include a citation exactly as it appears in the context, e.g., [Source: filename.pdf].
-
-Context:
-{context}
-
-Query: {query}
+Stages:
+  1. injection guard          (block obvious prompt-injection attempts)
+  2. PII redaction            (Presidio, or regex fallback) — the redacted text is
+                              what gets sent to the LLM *and* what gets stored
+  3. load chat history        (per-session memory, like the DynamoDB history in
+                              both AWS reference repos)
+  4. agent or classic RAG     (tool routing per the AWS agents article)
+  5. output policy enforcer
+  6. persist turn + sources   (so the UI can show citations and collect feedback)
 """
-    try:
-        api_key = os.getenv("GOOGLE_API_KEY")
-        if not api_key:
-             return "Error: No GOOGLE_API_KEY provided in environment variables."
-             
-        llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=api_key)
-        response = await llm.ainvoke([HumanMessage(content=prompt)])
-        return response.content
-    except Exception as e:
-        print("Gemini failed, falling back to mock Featherless AI Mistral-7B:", e)
-        return f"Fallback Model Response: Based on context, the query '{query}' was processed. [Source: Fallback]"
+import time
+from typing import AsyncIterator
 
-async def output_enforce(response: str) -> str:
-    # Stage 6: Output policy enforcer
-    confidential_terms = ["internal use only", "confidential", "secret"]
-    for term in confidential_terms:
-        if term in response.lower():
-            return "[REDACTED: Confidential Information Blocked by Policy Enforcer]"
-    return response
+import store
+from agent import AgentContext, run_agent, run_rag
+from config import settings
+from guardrails import GuardrailViolation, inject_guard, output_enforce, pii_strip
+from llm import get_llm
+from metrics import metrics
+import retrieval
 
-async def run_query_pipeline(query: str) -> str:
-    # Run through the pipecode pipeline
-    start_time = time.time()
-    metrics_data["total_queries"] += 1
-    
+
+async def _fallback_answer(query: str, ctx: AgentContext) -> dict:
+    """When the LLM is unavailable, return the best passages rather than a fake answer."""
     try:
-        safe_query = await inject_guard(query)
-        clean_query = await pii_strip(safe_query)
-        context = await embed_and_retrieve(clean_query)
-        response = await call_llm(clean_query, context)
-        safe_response = await output_enforce(response)
-        
-        metrics_data["total_latency_ms"] += (time.time() - start_time) * 1000
-        return safe_response
-    except Exception as e:
-        metrics_data["total_latency_ms"] += (time.time() - start_time) * 1000
-        return f"Pipeline Error: {str(e)}"
+        chunks = retrieval.retrieve(query, workspace=ctx.workspace, doc_ids=ctx.doc_ids)
+    except Exception:
+        chunks = []
+    for c in chunks:
+        ctx.sources.setdefault(c.id, c.to_source())
+    if not chunks:
+        answer = "The language model is currently unavailable and no relevant passages were found."
+    else:
+        bullets = "\n".join(f"- [Source: {c.citation}] {c.text[:240]}…" for c in chunks[:3])
+        answer = ("The language model is currently unavailable. These are the most relevant passages "
+                  f"from your documents:\n\n{bullets}")
+    return {"type": "final", "answer": answer, "sources": list(ctx.sources.values()),
+            "tools_used": ["search_financial_documents"], "degraded": True}
+
+
+async def stream_query_pipeline(query: str, session_id: str | None = None, workspace: str = "default",
+                                mode: str = "agent", doc_ids: list[str] | None = None,
+                                stream: bool = False) -> AsyncIterator[dict]:
+    start = time.time()
+    metrics.inc("total_queries")
+    session_id = store.ensure_session(session_id, workspace=workspace, title=query)
+    yield {"type": "session", "session_id": session_id}
+
+    try:
+        try:
+            safe_query = pii_strip(inject_guard(query))
+        except GuardrailViolation as e:
+            answer = str(e)
+            store.add_message(session_id, "user", "[blocked query]")
+            msg_id = store.add_message(session_id, "assistant", answer, {"blocked": True})
+            yield {"type": "final", "answer": answer, "sources": [], "tools_used": [], "blocked": True,
+                   "message_id": msg_id, "session_id": session_id}
+            return
+
+        history = store.get_history(session_id, limit=settings.history_turns * 2)
+        ctx = AgentContext(workspace=workspace, doc_ids=doc_ids or None)
+
+        final: dict | None = None
+        try:
+            llm = get_llm()
+            runner = run_agent if mode == "agent" else run_rag
+            async for event in runner(llm, safe_query, history, ctx, stream=stream):
+                if event["type"] == "final":
+                    final = event
+                else:
+                    yield event
+        except Exception as e:
+            print("LLM pipeline failed, returning retrieval-only fallback:", e)
+            metrics.inc("llm_failures")
+            final = await _fallback_answer(safe_query, ctx)
+
+        answer, blocked = output_enforce(final.get("answer") or "")
+        if blocked:
+            final["sources"] = []
+        store.add_message(session_id, "user", safe_query)
+        msg_id = store.add_message(session_id, "assistant", answer, {
+            "sources": final.get("sources", []),
+            "tools_used": final.get("tools_used", []),
+            "standalone_question": final.get("standalone_question"),
+        })
+        yield {**final, "answer": answer, "blocked": blocked, "message_id": msg_id, "session_id": session_id,
+               "redacted_query": safe_query if safe_query != query else None}
+    finally:
+        metrics.add_latency((time.time() - start) * 1000)
+
+
+async def run_query_pipeline(query: str, session_id: str | None = None, workspace: str = "default",
+                             mode: str = "agent", doc_ids: list[str] | None = None) -> dict:
+    start = time.time()
+    final: dict = {}
+    async for event in stream_query_pipeline(query, session_id, workspace, mode, doc_ids, stream=False):
+        if event["type"] == "final":
+            final = event
+    final.pop("type", None)
+    final["latency_ms"] = round((time.time() - start) * 1000)
+    return final
