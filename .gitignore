@@ -22,3 +22,6 @@ local_qdrant_db/
 # OS
 .DS_Store
 Thumbs.db
+
+# App data
+chat_store.db

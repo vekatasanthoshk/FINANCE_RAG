@@ -1,12 +1,18 @@
 fastapi
-uvicorn
+uvicorn[standard]
 pydantic
-langchain
+langchain-core>=1.0
+langchain-text-splitters
 langchain-google-genai
-qdrant-client
-PyPDF2
+qdrant-client>=1.10
+pypdf
 python-dotenv
 python-multipart
+tavily-python
+# Optional but recommended: NER-based PII redaction (falls back to regexes if absent)
 presidio-analyzer
 presidio-anonymizer
-tavily-python
+
+# Dev / test
+pytest
+httpx
